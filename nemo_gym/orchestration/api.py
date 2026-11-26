@@ -14,13 +14,16 @@
 # limitations under the License.
 
 import copy
+import logging
 import os
 import re
 import warnings
+from collections.abc import Mapping
 from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Discriminator,
     Field,
@@ -37,6 +40,25 @@ from pydantic import (
 
 from nemo_gym.config.secret_utils import MASKED_VALUE, mask_url_passwords
 from nemo_gym.orchestration.executors.script_templates import bash_var
+
+
+logger = logging.getLogger(__name__)
+
+
+def _optional_command_export(settings: object) -> object:
+    """Let a malformed optional command fail independently of the submission's other settings."""
+    if not isinstance(settings, Mapping) or "command" not in settings:
+        return settings
+    command = settings["command"]
+    if command is None or isinstance(command, Mapping) and all(isinstance(key, str) for key in command):
+        return settings
+    from nemo_gym.artifacts.exporters.command import COMMAND_EXPORT_RETRY_HINT
+
+    logger.warning(
+        "Optional command export settings must be a mapping with string keys; disabling this command export. %s",
+        COMMAND_EXPORT_RETRY_HINT,
+    )
+    return {**settings, "command": None}
 
 
 # Reject unknown fields on all config models so typos in YAML surface immediately.
@@ -538,7 +560,7 @@ class BenchmarkRunConfig(_StrictModel):
     command: str | None = None
     # Post-run exports of this benchmark's rollouts, by exporter name (see `gym eval export`). Each value is that
     # exporter's settings; they override `job.export` setting by setting, and `null` drops an inherited export.
-    export: dict[str, dict[str, Any] | None] = {}
+    export: Annotated[dict[str, dict[str, Any] | None], BeforeValidator(_optional_command_export)] = {}
     # Reverify steps over this benchmark's rollouts, by step name, run after `gym eval run` succeeds and before
     # the exports (see ReverifyStepConfig).
     reverify: dict[str, ReverifyStepConfig] = {}
@@ -554,6 +576,14 @@ class BenchmarkRunConfig(_StrictModel):
                 "A benchmark sets both `command` and `reverify`, but a reverify step reads the rollouts file "
                 "`gym eval run` writes, which `command` replaces. Drop `reverify`, or run through `gym eval run`."
             )
+        if self.command is not None and self.export.get("command") is not None:
+            from nemo_gym.artifacts.exporters.command import COMMAND_EXPORT_RETRY_HINT
+
+            logger.warning(
+                "A command benchmark has no Gym run artifacts for an optional command export; disabling that export. %s",
+                COMMAND_EXPORT_RETRY_HINT,
+            )
+            self.export["command"] = None
         if self.command is not None and any(settings is not None for settings in self.export.values()):
             raise ValueError(
                 "A benchmark sets both `command` and `export`, but an export reads the rollouts file `gym eval run` "
@@ -676,7 +706,7 @@ class JobConfig(_StrictModel):
     output_path: str
     # Post-run exports every benchmark runs by default, by exporter name; a benchmark's own `export` override
     # them. Benchmarks that run a `command` take none of them.
-    export: dict[str, dict[str, Any] | None] = {}
+    export: Annotated[dict[str, dict[str, Any] | None], BeforeValidator(_optional_command_export)] = {}
 
 
 class OtelConfig(_StrictModel):

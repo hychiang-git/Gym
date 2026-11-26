@@ -161,6 +161,7 @@ The saved `is_looping` field is `true` when severe repetition is detected and `f
 | **Evaluation** | Run an agent on tasks, score results, and measure performance. See [Evaluation](/about/concepts/evaluation) and the [Evaluate](/evaluation) workflow. |
 | **Benchmark** | Repeatable, versioned evaluation built on an environment: canonical dataset split, prompt configuration, metrics, and comparison protocol. Not every environment is used as a benchmark. See [Benchmarks](/evaluation/benchmarks). |
 | **pass@k** | Fraction of tasks with at least one success among *k* rollouts. See [Aggregate Metrics](/evaluation/aggregate-metrics). |
+| **Command exporter** | Optional exporter that runs a command directly in an isolated environment and exchanges JSON with it after evaluation. Use this term for `export.command`, not a benchmark's `command`, which replaces evaluation with a custom harness. See [Command exporter](/main/reference/cli-commands#command-exporter). |
 
 ### Training
 

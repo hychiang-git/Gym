@@ -14,12 +14,14 @@
 # limitations under the License.
 """Post-run exports of a submitted benchmark: which ones apply, with what settings, and whether they are valid."""
 
+import logging
 from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from nemo_gym.artifacts.exporter_registry import RUN_EXPORTER_CONFIGS
 from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME, EXPORT_RESULT_SUFFIX, EXPORTS_DIRNAME
+from nemo_gym.config.config_types import ConfigError
 from nemo_gym.orchestration.jobs import ROLLOUTS_FILENAME
 
 
@@ -32,6 +34,7 @@ ROLLOUTS_JSONL_FPATH_KEY = "rollouts_jsonl_fpath"
 RESULT_JSON_FPATH_KEY = "result_json_fpath"
 RESERVED_SETTINGS = (ROLLOUTS_JSONL_FPATH_KEY, RESULT_JSON_FPATH_KEY, "exporter")
 _GYM_JOB_ID_PREFIX = "gym-job-"
+logger = logging.getLogger(__name__)
 
 
 def _merge(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
@@ -104,7 +107,11 @@ def export_install_extras(names: list[str]) -> tuple[str, ...]:
 
 
 def validate_exports(config: "SubmitConfig") -> None:
-    """Reject, at submit time, any export that could not run: raises `ValueError` naming the benchmark and why."""
+    """Validate post-run exports, disabling only an optional command that cannot run.
+
+    Existing exporters retain strict submit-time validation. A command is an optional follow-up: bad settings
+    must not prevent the evaluation, and its warning explains how to backfill after correcting them.
+    """
     from pydantic import ValidationError
 
     from nemo_gym.artifacts.exporters import exporter_extras, load_run_exporter_config_model
@@ -114,7 +121,7 @@ def validate_exports(config: "SubmitConfig") -> None:
     job_id = f"{_GYM_JOB_ID_PREFIX}<submission>"
     for benchmark_name, benchmark in config.driver.benchmarks.items():
         exports = effective_exports(config, benchmark_name)
-        if exports and on_kubernetes:
+        if any(name != "command" for name in exports) and on_kubernetes:
             raise ValueError(
                 f"Benchmark '{benchmark_name}' sets `export`, which is not supported on Kubernetes compute yet."
             )
@@ -125,32 +132,56 @@ def validate_exports(config: "SubmitConfig") -> None:
         live = set(exporter_extras(benchmark.run))
         for name, settings in exports.items():
             where = f"Benchmark '{benchmark_name}' export '{name}'"
-            if name not in RUN_EXPORTER_CONFIGS:
-                raise ValueError(f"{where}: unknown exporter. Available exporters: {', '.join(RUN_EXPORTER_CONFIGS)}.")
-            if name in live:
-                raise ValueError(
-                    f"{where}: the run settings already enable the live {name} exporter, which would log the same "
-                    f"run twice. Use the live exporter or the export, not both."
-                )
-            reserved = sorted(set(settings) & set(RESERVED_SETTINGS))
-            if reserved:
-                raise ValueError(f"{where}: {', '.join(reserved)} are set per benchmark by the orchestrator.")
-            model = load_run_exporter_config_model(name)
-            unknown = sorted(set(settings) - set(model.model_fields))
-            if unknown:
-                known = ", ".join(sorted(set(model.model_fields) - set(RESERVED_SETTINGS)))
-                raise ValueError(f"{where}: unknown settings {', '.join(unknown)}. Known settings: {known}.")
-            full = export_run_settings(
-                name,
-                settings,
-                benchmark_name=benchmark_name,
-                gym_job_id=job_id,
-                bench_dir=Path(config.job.output_path) / job_id / benchmark_name,
-            )
             try:
-                validated = model.model_validate(full)
-            except ValidationError as exc:
-                problems = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors())
-                raise ValueError(f"{where}: invalid settings ({problems}).") from exc
-            if hasattr(validated, "is_available") and not validated.is_available:
-                raise ValueError(f"{where}: the settings are incomplete for {name}; see the settings of `{name}`.")
+                if on_kubernetes:
+                    raise ValueError(f"{where}: post-run exports are not supported on Kubernetes compute yet.")
+                if name not in RUN_EXPORTER_CONFIGS:
+                    raise ValueError(
+                        f"{where}: unknown exporter. Available exporters: {', '.join(RUN_EXPORTER_CONFIGS)}."
+                    )
+                if name in live:
+                    raise ValueError(
+                        f"{where}: the run settings already enable the live {name} exporter, which would log the same "
+                        f"run twice. Use the live exporter or the export, not both."
+                    )
+                reserved = sorted(set(settings) & set(RESERVED_SETTINGS))
+                if reserved:
+                    raise ValueError(f"{where}: {', '.join(reserved)} are set per benchmark by the orchestrator.")
+                model = load_run_exporter_config_model(name)
+                unknown = sorted(set(settings) - set(model.model_fields))
+                if unknown:
+                    known = ", ".join(sorted(set(model.model_fields) - set(RESERVED_SETTINGS)))
+                    raise ValueError(f"{where}: unknown settings {', '.join(unknown)}. Known settings: {known}.")
+                full = export_run_settings(
+                    name,
+                    settings,
+                    benchmark_name=benchmark_name,
+                    gym_job_id=job_id,
+                    bench_dir=Path(config.job.output_path) / job_id / benchmark_name,
+                )
+                try:
+                    validated = model.model_validate(full)
+                except ValidationError as exc:
+                    problems = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors())
+                    raise ValueError(f"{where}: invalid settings ({problems}).") from exc
+                if hasattr(validated, "is_available") and not validated.is_available:
+                    raise ValueError(f"{where}: the settings are incomplete for {name}; see the settings of `{name}`.")
+                if name == "command":
+                    from nemo_gym.orchestration.executors.utils import flatten_export_args
+
+                    try:
+                        flatten_export_args(full, preserve_mappings=frozenset({"input"}))
+                    except ValueError as exc:
+                        # Serialization errors may include caller data, so log only the unsupported boundary.
+                        raise ValueError(f"{where}: settings cannot be passed as Hydra overrides.") from exc
+            except (ConfigError, ImportError, ValueError) as exc:
+                if name != "command":
+                    raise
+                from nemo_gym.artifacts.exporters.command import COMMAND_EXPORT_RETRY_HINT
+
+                # A benchmark-local null suppresses an inherited command without changing the job defaults or
+                # any other benchmark.
+                benchmark.export["command"] = None
+                logger.warning(
+                    "%s Disabling this benchmark's optional command export. %s", exc, COMMAND_EXPORT_RETRY_HINT
+                )

@@ -21,6 +21,7 @@ or any backend.
 # Exporter name -> "module:class". Classes load on demand.
 RUN_EXPORTERS: dict[str, str] = {
     "atif": "nemo_gym.artifacts.exporters.atif:AtifExporter",
+    "command": "nemo_gym.artifacts.exporters.command:CommandExporter",
     "evalrdl": "nemo_gym.artifacts.exporters.evalrdl:EvalRDLExporter",
     "mlflow": "nemo_gym.artifacts.exporters.mlflow:MLflowExporter",
     "wandb": "nemo_gym.artifacts.exporters.wandb:WandbExporter",
@@ -28,6 +29,7 @@ RUN_EXPORTERS: dict[str, str] = {
 # Exporter name -> "module:class" of the model holding its settings, importable without the exporter's SDK.
 RUN_EXPORTER_CONFIGS: dict[str, str] = {
     "atif": "nemo_gym.trajectory.atif_export:ExportAtifConfig",
+    "command": "nemo_gym.artifacts.exporters.command:CommandExportConfig",
     "evalrdl": "nemo_gym.artifacts.exporters.evalrdl:EvalRDLExportConfig",
     "mlflow": "nemo_gym.artifacts.exporters.mlflow_config:MLflowExportConfig",
     "wandb": "nemo_gym.artifacts.exporters.wandb_config:WandbExportConfig",

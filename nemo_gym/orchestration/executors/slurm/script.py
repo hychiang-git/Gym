@@ -1489,7 +1489,8 @@ def build_sbatch_script(
                             benchmark_name=benchmark_name,
                             gym_job_id=remote_bench_dir.parent.name,
                             bench_dir=remote_bench_dir,
-                        )
+                        ),
+                        preserve_mappings=frozenset({"input"}) if name == "command" else frozenset(),
                     ),
                 )
                 for name, settings in exports.items()

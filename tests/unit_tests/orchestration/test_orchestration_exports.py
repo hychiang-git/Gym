@@ -20,10 +20,12 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from pydantic import ValidationError
 
+from nemo_gym.config.config_types import RunExportConfig
 from nemo_gym.orchestration.api import SubmitConfig
 from nemo_gym.orchestration.executors.script_templates import render_driver_entrypoint, render_export_tail
 from nemo_gym.orchestration.executors.slurm.script import build_sbatch_script
@@ -264,6 +266,201 @@ class TestValidation:
         _submit(compute=KUBERNETES)
 
 
+class TestOptionalCommandValidation:
+    @pytest.mark.parametrize("disabled_command", [False, True])
+    def test_an_unconfigured_or_disabled_command_is_not_loaded(
+        self, monkeypatch: pytest.MonkeyPatch, disabled_command: bool
+    ) -> None:
+        from nemo_gym.artifacts import exporters
+
+        original = exporters.load_run_exporter_config_model
+        loaded = []
+
+        def load(name: str) -> type[RunExportConfig]:
+            loaded.append(name)
+            assert name != "command"
+            return original(name)
+
+        monkeypatch.setattr(exporters, "load_run_exporter_config_model", load)
+
+        settings: dict[str, Any] = {"evalrdl": {"label": "nightly"}}
+        if disabled_command:
+            settings["command"] = None
+        config = _submit(job_exports=settings)
+
+        assert loaded == ["evalrdl"]
+        assert effective_exports(config, "gpqa") == {"evalrdl": {"label": "nightly"}}
+
+    def test_a_valid_command_is_kept_after_the_other_export(self) -> None:
+        settings = {"argv": ["example-exporter"], "requirements": ["example-exporter==1.0"]}
+        config = _submit(job_exports={"evalrdl": {"label": "nightly"}, "command": settings})
+
+        assert list(effective_exports(config, "gpqa")) == ["evalrdl", "command"]
+        assert effective_exports(config, "gpqa")["command"] == settings
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            {},
+            {
+                "records": [{"checkpoint": "bf16", "tokens": 7}, {}],
+                "options": {},
+                "flags": [True, False, None],
+                "string": "true",
+                "empty_string": "",
+                "nothing": None,
+                "spaced key": "value",
+            },
+        ],
+    )
+    def test_valid_structured_command_input_reaches_the_job_without_changing_values(
+        self, monkeypatch: pytest.MonkeyPatch, data: dict[str, Any]
+    ) -> None:
+        from nemo_gym.artifacts.exporters.command import CommandExportConfig
+        from nemo_gym.orchestration.executors.slurm import script
+
+        tail = Mock(wraps=script.render_export_tail)
+        monkeypatch.setattr(script, "render_export_tail", tail)
+        settings = {"argv": ["example-exporter", "a b", "true"], "input": data}
+        config = _submit(job_exports={"command": settings})
+
+        assert f"{STEP} command" in _script(config)
+        [(name, arguments)] = tail.call_args.args[1]
+        assert name == "command"
+        tokens = [shlex.split(arg)[0] for arg in arguments]
+        validated = CommandExportConfig.model_validate(_parse_overrides(tokens))
+        assert validated.argv == settings["argv"] and validated.input == settings["input"]
+        if data:
+            assert isinstance(validated.input["flags"][0], bool)
+            assert isinstance(validated.input["string"], str)
+
+    @pytest.mark.parametrize("data", [{"a=b": "do-not-log"}, {"records": [{"null": "do-not-log"}]}])
+    def test_command_input_that_cannot_reach_the_job_warns_without_echoing_values(
+        self, caplog: pytest.LogCaptureFixture, data: dict[str, Any]
+    ) -> None:
+        config = _submit(
+            job_exports={"evalrdl": {"label": "nightly"}, "command": {"argv": ["example-exporter"], "input": data}}
+        )
+
+        assert effective_exports(config, "gpqa") == {"evalrdl": {"label": "nightly"}}
+        assert f"{STEP} evalrdl" in _script(config) and f"{STEP} command" not in _script(config)
+        assert "settings cannot be passed as Hydra overrides" in caplog.text
+        assert "do-not-log" not in caplog.text
+
+    @pytest.mark.parametrize("scope", ["job", "benchmark"])
+    @pytest.mark.parametrize("command", ["not-a-mapping", ["example-exporter"], 7, False, {7: "not-a-string-key"}])
+    def test_a_malformed_command_entry_warns_without_blocking_other_exports(
+        self, caplog: pytest.LogCaptureFixture, scope: str, command: Any
+    ) -> None:
+        settings = {"evalrdl": {"label": "nightly"}, "command": command}
+        kwargs = {"job_exports": settings} if scope == "job" else {"benchmarks": {"gpqa": {"export": settings}}}
+
+        config = _submit(**kwargs)
+
+        assert effective_exports(config, "gpqa") == {"evalrdl": {"label": "nightly"}}
+        assert settings["command"] == command
+        assert "command export settings must be a mapping" in caplog.text
+        assert "gym eval export command" in caplog.text and "backfill" in caplog.text
+
+    @pytest.mark.parametrize("scope", ["job", "benchmark"])
+    def test_a_malformed_other_export_entry_is_still_a_configuration_error(self, scope: str) -> None:
+        settings = {"evalrdl": "not-a-mapping", "command": "also-not-a-mapping"}
+        kwargs = {"job_exports": settings} if scope == "job" else {"benchmarks": {"gpqa": {"export": settings}}}
+
+        with pytest.raises(ValidationError, match="evalrdl"):
+            _submit(**kwargs)
+
+    @pytest.mark.parametrize("settings", ["command", ["command"], 7, None])
+    def test_a_malformed_export_container_is_still_a_configuration_error(self, settings: Any) -> None:
+        data = _config()
+        data["job"]["export"] = settings
+
+        with pytest.raises(ValidationError, match="export"):
+            SubmitConfig.model_validate(data)
+
+    def test_absent_export_defaults_are_preserved_without_a_warning(self, caplog: pytest.LogCaptureFixture) -> None:
+        config = _submit()
+
+        assert config.job.export == {} and config.driver.benchmarks["gpqa"].export == {}
+        assert caplog.records == []
+
+    def test_an_optional_command_export_on_a_command_benchmark_warns_instead_of_blocking_submission(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config = _submit(
+            benchmarks={"custom": {"command": "echo hi", "export": {"command": {"argv": ["example-exporter"]}}}}
+        )
+
+        assert effective_exports(config, "custom") == {}
+        assert config.driver.benchmarks["custom"].export["command"] is None
+        assert "command benchmark has no Gym run artifacts" in caplog.text
+        assert "gym eval export command" in caplog.text
+
+    def test_other_exports_on_a_command_benchmark_are_still_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="sets both `command` and `export`"):
+            _submit(
+                benchmarks={"custom": {"command": "echo hi", "export": {"command": {"argv": ["echo"]}, "evalrdl": {}}}}
+            )
+
+    @pytest.mark.parametrize(
+        "settings",
+        [
+            {},
+            {"argv": []},
+            {"argv": "example-exporter"},
+            {"argv": ["example-exporter"], "timeout_s": 0},
+            {"argv": ["example-exporter"], "argz": "typo"},
+            {"argv": ["example-exporter"], "result_json_fpath": "elsewhere"},
+            {"argv": ["example-exporter"], "rollouts_jsonl_fpath": "elsewhere"},
+            {"argv": ["example-exporter"], "exporter": "mlflow"},
+        ],
+    )
+    def test_invalid_command_warns_and_preserves_the_evaluation_and_other_exports(
+        self, caplog: pytest.LogCaptureFixture, settings: dict[str, Any]
+    ) -> None:
+        config = _submit(job_exports={"evalrdl": {"label": "nightly"}, "command": settings})
+
+        assert config.driver.benchmarks["gpqa"].export["command"] is None
+        assert effective_exports(config, "gpqa") == {"evalrdl": {"label": "nightly"}}
+        assert "Disabling this benchmark's optional command export" in caplog.text
+        assert "gym eval export command" in caplog.text
+        assert "backfill" in caplog.text and "evaluation does not need to run again" in caplog.text
+        script = _script(config)
+        assert f"{STEP} evalrdl" in script
+        assert f"{STEP} command" not in script
+
+    def test_invalid_command_does_not_disable_a_valid_benchmark_override(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config = _submit(
+            job_exports={"command": {"timeout_s": 0}},
+            benchmarks={"invalid": {}, "valid": {"export": {"command": {"argv": ["echo"], "timeout_s": 5}}}},
+        )
+
+        assert effective_exports(config, "invalid") == {}
+        assert effective_exports(config, "valid") == {"command": {"argv": ["echo"], "timeout_s": 5}}
+        assert config.job.export == {"command": {"timeout_s": 0}}
+        assert "Benchmark 'invalid'" in caplog.text
+        assert "Benchmark 'valid'" not in caplog.text
+
+    def test_unsupported_command_on_kubernetes_warns_instead_of_blocking_submission(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config = _submit(job_exports={"command": {"argv": ["echo"]}}, compute=KUBERNETES)
+
+        assert effective_exports(config, "gpqa") == {}
+        assert "not supported on Kubernetes" in caplog.text
+        assert "gym eval export command" in caplog.text
+
+    def test_invalid_other_exporters_still_use_existing_strict_validation(self) -> None:
+        with pytest.raises(ValidationError, match="settings are incomplete for mlflow"):
+            _submit(job_exports={"command": {}, "mlflow": {"mlflow_tracking_uri": "https://mlflow.example"}})
+
+    def test_kubernetes_still_rejects_other_post_run_exports(self) -> None:
+        with pytest.raises(ValidationError, match="not supported on Kubernetes compute yet"):
+            _submit(job_exports={"command": {"argv": ["echo"]}, "evalrdl": {}}, compute=KUBERNETES)
+
+
 def _script(config: SubmitConfig, name: str = "gpqa") -> str:
     compute = next(iter(config.compute.values()))
     return build_sbatch_script(config, name, config.driver.benchmarks[name], compute, BENCH_DIR)
@@ -370,6 +567,15 @@ def _calls(tail_env: dict[str, Any]) -> list[str]:
 
 
 class TestExportTail:
+    def test_failed_optional_command_export_does_not_change_the_evaluation_exit_code(
+        self, tail_env: dict[str, Any]
+    ) -> None:
+        completed = _run_tail(tail_env, [("mlflow", []), ("command", [])], FAKE_EXPORT_FAILS="command")
+
+        assert completed.returncode == 0
+        assert _calls(tail_env) == ["run", f"{STEP_ARGS} mlflow", f"{STEP_ARGS} command"]
+        assert (tail_env["bench"] / "eval.exit").read_text().strip() == "0"
+
     def test_a_successful_run_is_followed_by_each_export_in_order(self, tail_env: dict[str, Any]) -> None:
         completed = _run_tail(tail_env, [("atif", ["+a=1"]), ("evalrdl", ["+label=x"])])
 

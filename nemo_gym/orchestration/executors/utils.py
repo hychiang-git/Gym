@@ -89,20 +89,23 @@ def render_target_args(
 _EXPORT_SETTING_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_\-]*")
 
 
-def flatten_export_args(settings: dict[str, Any], prefix: str = "") -> list[str]:
+def flatten_export_args(
+    settings: dict[str, Any], prefix: str = "", *, preserve_mappings: frozenset[str] = frozenset()
+) -> list[str]:
     """Flatten export settings into shell-quoted `+key.path=value` tokens that Hydra reads back unchanged.
 
     Unlike `flatten_run_args`, which shell-quotes scalars and flat lists as they are, each value is encoded for
     Hydra first, so a string keeps its type and its characters, and numbers, booleans and null keep theirs. The
     shell quotes are gone by the time Hydra parses the argument, which is why shell quoting alone is not enough.
+    `preserve_mappings` keeps selected values whole, including empty objects inside a command's structured input.
     """
     args = []
     for key, value in settings.items():
         if not _EXPORT_SETTING_NAME.fullmatch(key):
             raise ValueError(f"The export setting name {key!r} cannot be written as a Hydra override.")
         full_key = f"{prefix}.{key}" if prefix else key
-        if isinstance(value, dict):
-            args.extend(flatten_export_args(value, full_key))
+        if isinstance(value, dict) and full_key not in preserve_mappings:
+            args.extend(flatten_export_args(value, full_key, preserve_mappings=preserve_mappings))
         else:
             args.append(shlex.quote(f"+{full_key}={hydra_literal(value)}"))
     return args
