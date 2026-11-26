@@ -1117,7 +1117,7 @@ gym eval aggregate \
 
 ### `gym eval export`
 
-Export a finished run with an exporter, chosen by the optional `EXPORTER` argument. `atif` is the default; `mlflow` and `wandb` send a finished run to those tracking backends, and `evalrdl` uploads it to EvalRDL. Exporter settings are Hydra `+key=value` overrides; the option flags below are equivalent forms for `atif`.
+Export a finished run with an exporter, chosen by the optional `EXPORTER` argument. `atif` is the default; `mlflow` and `wandb` send a finished run to those tracking backends, `evalrdl` uploads it to EvalRDL, and `command` runs your own exporter. Exporter settings are Hydra `+key=value` overrides; the option flags below are equivalent forms for `atif`.
 
 `atif` exports supported `ng_trajectory` attachments from a Gym rollouts JSONL file as ATIF v1.7. The command writes one ATIF
 trajectory per rollout plus a manifest that preserves Gym's task and rollout identity. It is a strict offline conversion:
@@ -1131,7 +1131,7 @@ row's `agent_ref.name`; `--agent-version` records the version of that agent impl
 
 | Option | Description |
 | --- | --- |
-| `EXPORTER` | Exporter to run: `atif`, `mlflow`, `wandb` or `evalrdl`. Defaults to `atif`. |
+| `EXPORTER` | Exporter to run: `atif`, `mlflow`, `wandb`, `evalrdl` or `command`. Defaults to `atif`. |
 | `--format atif` | Deprecated. Pass the exporter name instead. |
 | `--rollouts PATH` | Gym rollouts JSONL containing `ng_trajectory` version `1.0` attachments. |
 | `--output-dir DIR` | New directory for the ATIF files and manifest. |
@@ -1214,6 +1214,65 @@ gym eval export evalrdl \
     +rollouts_jsonl_fpath=results/rollouts.jsonl \
     +label=nightly '+tags=[a,b]' +meta.model=qwen
 ```
+
+#### Command exporter
+
+`command` runs a JSON-compatible exporter of your choice in an isolated environment. It is opt-in: installing a
+package does not enable it, and runs without a configured command keep their existing behavior. Like the tracking
+exporters, it requires the finished run's saved config and current aggregate metrics; the rollouts file is optional.
+
+| Setting | Description |
+| --- | --- |
+| `+rollouts_jsonl_fpath=PATH` | The run's rollouts path, used to locate its sidecars even if the rollouts file is absent. |
+| `+argv=[EXECUTABLE,ARG,...]` | Required executable and arguments. Executed directly, without a shell or shell expansion. |
+| `+requirements=[SPEC,...]` | Packages to install in the isolated environment. Defaults to `[]`; pin versions for reproducibility. |
+| `+input={...}` | JSON object passed to the command unchanged. Defaults to `{}`. |
+| `+timeout_s=SECONDS` | Positive finite command deadline, default `300`. On timeout the command's process group is terminated. |
+| `+required_exports=[NAME,...]` | Exporters whose version-1 delivery receipts must match the current run files before the command starts. Defaults to `[]`. |
+
+For example, after exporting to MLflow above, run your own protocol-compatible script against that completed export:
+
+```bash
+gym eval export command \
+    +rollouts_jsonl_fpath=results/rollouts.jsonl \
+    '+argv=["python","/shared/tools/export_run.py"]' \
+    '+required_exports=[mlflow]' \
+    '+input={state_dir:/shared/export-state}' \
+    +timeout_s=300
+```
+
+The command receives one JSON object on stdin:
+
+- `schema_version`: `1`.
+- `artifacts`: absolute paths keyed by `rollouts_jsonl_fpath`, `failures_jsonl_fpath`,
+  `materialized_inputs_jsonl_fpath`, `aggregate_metrics_json_fpath` and `resolved_config_yaml_fpath`.
+  Optional files can be absent.
+- `export_receipts`: one entry per required exporter, containing its receipt file `path` and the verified version-1
+  `receipt` object, including the exact backend run identity. A missing, malformed or stale receipt fails the export
+  before running the command.
+- `input`: your configured JSON object.
+
+Receipt verification is a preflight check, not a lock. Commands that update a remote service must revalidate
+artifact and backend identities before writing and make retries safe themselves.
+
+Stdout must contain one JSON object, no larger than 1 MiB, with `state` set to `succeeded`, `skipped` or `failed`.
+It may include a `detail` JSON object; a failed result may also supply an `error` string and positive integer
+`exit_code`. For example:
+
+```json
+{"state":"succeeded","detail":{"updated":true}}
+```
+
+Write logs to stderr. A nonzero process exit, invalid result or timeout fails only the export. For submitted jobs,
+the failure is recorded and warned about without changing the evaluation's exit code. Correct the command and rerun
+`gym eval export command` on the saved artifacts to backfill without repeating inference. A submitted job's already
+successful or skipped command result is not repeated automatically.
+
+The command's working directory and request staging are temporary. Use absolute script paths, and put any retry
+state or command-owned receipts on durable storage, with their paths supplied through `input`. Provide credentials
+through environment variables, never `argv`, `input` or `requirements`: submission settings are saved on disk. Keep
+credentials out of stdout, stderr and result details too. See [submitted exports](/orchestration/configuration#export)
+for automatic execution after a successful run.
 
 See [ATIF Export](/main/reference/atif-export) for supported trajectories, preserved evidence, and conversion limitations.
 

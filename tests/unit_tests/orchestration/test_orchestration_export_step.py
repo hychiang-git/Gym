@@ -131,6 +131,63 @@ def test_a_crash_inside_the_export_is_recorded_as_failed_and_still_raised(tmp_pa
     assert _result(tmp_path)["error"] == "RuntimeError: backend exploded"
 
 
+def test_an_optional_command_exception_is_recorded_and_warns_without_a_traceback(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    FakeExporter.outcome = RuntimeError("configured executable is unavailable")
+
+    result = runner.run_export("command", _config(tmp_path))
+
+    assert result.state is ExportState.FAILED
+    assert _result(tmp_path)["state"] == "failed"
+    assert "configured executable is unavailable" in _result(tmp_path)["error"]
+    assert "Optional command export failed" in caplog.text
+    assert "gym eval export command" in caplog.text and "backfill" in caplog.text
+    assert not any(record.exc_info for record in caplog.records)
+
+
+def test_an_optional_command_failure_warns_and_keeps_a_separate_failed_result(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    FakeExporter.outcome = ExportResult.failed("worker could not install its requirements", exit_code=4)
+
+    result = runner.run_export("command", _config(tmp_path))
+
+    assert result.exit_code == 4
+    assert _result(tmp_path)["state"] == "failed" and _result(tmp_path)["exit_code"] == 4
+    assert "gym eval export command" in caplog.text
+    assert "evaluation does not need to run again" in caplog.text
+
+
+def test_an_optional_command_failure_already_reported_by_the_exporter_does_not_warn_twice(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from nemo_gym.artifacts.exporters.command import COMMAND_EXPORT_RETRY_HINT
+
+    FakeExporter.outcome = ExportResult.failed(f"Command failed. {COMMAND_EXPORT_RETRY_HINT}")
+
+    result = runner.run_export("command", _config(tmp_path))
+
+    assert result.state is ExportState.FAILED
+    assert _result(tmp_path)["state"] == "failed"
+    assert caplog.records == []
+
+
+def test_invalid_optional_command_settings_do_not_echo_the_configuration_input(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    result_fpath = tmp_path / "command.result.json"
+
+    result = runner.run_export(
+        "command", OmegaConf.create({"result_json_fpath": str(result_fpath), "input": {"secret": "not-for-logs"}})
+    )
+
+    assert result.state is ExportState.FAILED
+    assert "rollouts_jsonl_fpath" in result.error
+    assert "not-for-logs" not in caplog.text
+    assert "not-for-logs" not in result_fpath.read_text()
+
+
 def test_a_bad_exporter_is_recorded_as_failed_and_still_raised(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     def unknown(name: str) -> type:
         raise ConfigError(f"Unknown exporter {name!r}.")

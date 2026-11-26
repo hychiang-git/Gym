@@ -21,13 +21,14 @@ finished, retrying one that was interrupted) lives here.
 """
 
 import json
+import logging
 import os
 import sys
 from pathlib import Path
 from typing import Any, Optional
 
 from omegaconf import DictConfig
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from nemo_gym.artifacts.exporters import load_run_exporter_class
 from nemo_gym.artifacts.exporters.base import ExportResult, ExportState
@@ -38,6 +39,7 @@ from nemo_gym.orchestration.exports import RESULT_JSON_FPATH_KEY
 
 RUNNING_STATE = "running"
 _FINAL_STATES = (ExportState.SUCCEEDED.value, ExportState.SKIPPED.value)
+logger = logging.getLogger(__name__)
 
 
 def _write_json_atomically(path: Path, payload: dict[str, Any]) -> None:
@@ -69,7 +71,8 @@ def run_export(name: str, global_config_dict: DictConfig) -> ExportResult:
     in that file, which is how a job that runs several exports can tell them apart afterwards: no file means never attempted, `running` means interrupted (for
     example at the walltime), and anything else is a final result. An export that already succeeded or was
     skipped is not repeated; a failed or interrupted one is retried. A configuration error is recorded as a
-    failed result too, and still raised.
+    failed result too. Optional command failures warn with an export-only backfill path; errors from existing
+    exporters are still raised.
     """
     # Only the result file is read here; the rest of the shared settings are validated inside the recording
     # boundary below, so an error in them is written to the result file too.
@@ -86,12 +89,23 @@ def run_export(name: str, global_config_dict: DictConfig) -> ExportResult:
         exporter = load_run_exporter_class(name).from_global_config(global_config_dict)
         result = exporter.export(RunArtifacts(settings.rollouts_jsonl_fpath))
     except Exception as exc:
-        if result_fpath is not None:
-            _write_json_atomically(
-                result_fpath,
-                _result_payload(ExportResult.failed(f"{type(exc).__name__}: {exc}")),
+        if name == "command" and isinstance(exc, ValidationError):
+            # Pydantic's full exception includes input values, which can contain command credentials.
+            problems = "; ".join(
+                f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in exc.errors()
             )
-        raise
+            result = ExportResult.failed(f"Invalid command export settings: {problems}")
+        else:
+            result = ExportResult.failed(f"{type(exc).__name__}: {exc}")
+        if name != "command":
+            if result_fpath is not None:
+                _write_json_atomically(result_fpath, _result_payload(result))
+            raise
+    if name == "command" and result.state is ExportState.FAILED:
+        from nemo_gym.artifacts.exporters.command import COMMAND_EXPORT_RETRY_HINT
+
+        if COMMAND_EXPORT_RETRY_HINT not in (result.error or ""):
+            logger.warning("Optional command export failed: %s. %s", result.error, COMMAND_EXPORT_RETRY_HINT)
     if result_fpath is not None:
         _write_json_atomically(result_fpath, _result_payload(result))
     return result

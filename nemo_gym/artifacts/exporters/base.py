@@ -146,6 +146,27 @@ def _artifact_version(artifacts: RunArtifacts) -> dict[str, Optional[str]]:
     return version
 
 
+def _valid_export_receipt(receipt: object, version: dict[str, str | None]) -> bool:
+    """Whether a delivery receipt has the shared version-1 shape (contents are checked separately)."""
+    return (
+        isinstance(receipt, dict)
+        and type(receipt.get("version")) is int
+        and receipt["version"] == 1
+        and isinstance(receipt.get("run_id"), str)
+        and bool(receipt["run_id"].strip())
+        and type(receipt.get("uploaded_rollouts")) is bool
+        and type(receipt.get("rollout_projection_version")) is int
+        and receipt["rollout_projection_version"] == 1
+        and isinstance(receipt.get("artifacts"), dict)
+        and receipt["artifacts"].keys() == version.keys()
+        and all(
+            digest is None
+            or (isinstance(digest, str) and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest))
+            for digest in receipt["artifacts"].values()
+        )
+    )
+
+
 def _upload_intent(config: DictConfig) -> UploadRolloutsConfigMixin:
     """The upload settings in `config`, resolving only those values.
 
@@ -421,27 +442,7 @@ class BaseExporter(Exporter):
                     receipt = orjson.loads(marker.read_bytes())
                 except orjson.JSONDecodeError:
                     receipt = None
-                if (
-                    not isinstance(receipt, dict)
-                    or type(receipt.get("version")) is not int
-                    or receipt["version"] != 1
-                    or not isinstance(receipt.get("run_id"), str)
-                    or not receipt["run_id"].strip()
-                    or type(receipt.get("uploaded_rollouts")) is not bool
-                    or type(receipt.get("rollout_projection_version")) is not int
-                    or receipt["rollout_projection_version"] != 1
-                    or not isinstance(receipt.get("artifacts"), dict)
-                    or receipt["artifacts"].keys() != version.keys()
-                    or any(
-                        digest is not None
-                        and (
-                            not isinstance(digest, str)
-                            or len(digest) != 64
-                            or any(c not in "0123456789abcdef" for c in digest)
-                        )
-                        for digest in receipt["artifacts"].values()
-                    )
-                ):
+                if not _valid_export_receipt(receipt, version):
                     return ExportResult.failed(
                         f"Cannot verify the legacy or malformed export receipt {marker}; it is left unchanged and "
                         "nothing was exported."
